@@ -8,3 +8,5 @@ google-generativeai
 google-auth
 pydub
 elevenlabs
+Flask
+gunicorn
