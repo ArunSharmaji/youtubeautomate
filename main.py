@@ -18,16 +18,17 @@ from flask import Flask, jsonify
 # --- CONFIGURATION for Render ---
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
 CLIPDROP_API_KEY = os.environ.get("CLIPDROP_API_KEY")
-ELEVENLABS_API_KEY = os.environ.get("ELEVENLABS_API_KEY") # Kept for future use
+ELEVENLABS_API_KEY = os.environ.get("ELEVENLABS_API_KEY")
 YOUTUBE_SCOPES = ["https://www.googleapis.com/auth/youtube.upload"]
 
 # --- PATHS for Render's Persistent Disk ---
-STORAGE_PATH = "/var/data/storybook" 
+# This path MUST exactly match your disk's "Mount Path" in Render's settings.
+STORAGE_PATH = "/var/data/storybot" 
 YOUTUBE_TOKEN_FILE = os.path.join(STORAGE_PATH, "youtube_token.json")
 STORY_PROMPTS_FILE = os.path.join(STORAGE_PATH, "story_prompts.txt")
-ASSETS_DIR = os.path.join(STORAGE_PATH, "assets") # Temporary files
+ASSETS_DIR = os.path.join(STORAGE_PATH, "assets") # For temporary generated files
 
-# These folders are for assets you upload to your GitHub repo
+# These folders are for STATIC assets you upload to your GitHub repo
 MUSIC_FOLDER = "music" 
 INTRO_FOLDER = "intros"
 OUTRO_FOLDER = "outros"
@@ -36,10 +37,13 @@ NUM_SCENES = 6
 
 # --- INITIALIZATION ---
 app = Flask(__name__)
+# We create the necessary persistent directories when the app starts
 os.makedirs(ASSETS_DIR, exist_ok=True)
+
 
 # --- HELPERS ---
 def get_random_file_from_repo(folder):
+    """Gets a random file from a folder in the GitHub repo."""
     if not os.path.exists(folder) or not os.listdir(folder):
         return None
     files = [os.path.join(folder, f) for f in os.listdir(folder) if not f.startswith(".")]
@@ -93,10 +97,10 @@ def generate_images(prompts):
         files = {"prompt": (None, p)}
         r = requests.post(api_url, headers=headers, files=files)
         r.raise_for_status()
-        out = os.path.join(ASSETS_DIR, f"scene_{i+1}.png")
-        with open(out, "wb") as f:
+        out_path = os.path.join(ASSETS_DIR, f"scene_{i+1}.png")
+        with open(out_path, "wb") as f:
             f.write(r.content)
-        paths.append(out)
+        paths.append(out_path)
     return paths
 
 # --- NARRATION (gTTS) ---
@@ -105,9 +109,9 @@ def generate_audio(script):
     for i, text in enumerate(script):
         print(f"🎤 Generating narration {i+1}...")
         tts = gTTS(text=text, lang='en')
-        out = os.path.join(ASSETS_DIR, f"scene_{i+1}.mp3")
-        tts.save(out)
-        paths.append(out)
+        out_path = os.path.join(ASSETS_DIR, f"scene_{i+1}.mp3")
+        tts.save(out_path)
+        paths.append(out_path)
     return paths
 
 # --- VIDEO ASSEMBLY ---
@@ -128,7 +132,6 @@ def assemble_video(images, audios, script):
         audio_clip = AudioFileClip(audio_path)
         img_clip = ImageClip(img_path).set_duration(audio_clip.duration)
         
-        # Pan and zoom effect
         img_w, img_h = img_clip.size
         zoom_factor = 1.2
         img_clip_zoomed = img_clip.resize(height=int(img_h * zoom_factor)).fx(vfx.crop, width=img_w, height=img_h, x_center=int(img_w*zoom_factor/2), y_center=int(img_h*zoom_factor/2))
@@ -152,7 +155,7 @@ def assemble_video(images, audios, script):
 
     final = concatenate_videoclips(clips, method="compose")
     out_path = os.path.join(ASSETS_DIR, "final_story.mp4")
-    final.write_videofile(out_path, fps=24)
+    final.write_videofile(out_path, fps=24, threads=2) # Added threads for performance
     return out_path
 
 # --- THUMBNAIL GEN ---
@@ -170,28 +173,24 @@ def generate_thumbnail(story_prompt):
     r = requests.post(api_url, headers=headers, files=files)
     r.raise_for_status()
 
-    out = os.path.join(ASSETS_DIR, "thumbnail.png")
-    with open(out, "wb") as f:
+    out_path = os.path.join(ASSETS_DIR, "thumbnail.png")
+    with open(out_path, "wb") as f:
         f.write(r.content)
-    return out
+    return out_path
 
 # --- YOUTUBE UPLOAD ---
 def upload_to_youtube(video_path, story_prompt):
     print("📤 Uploading to YouTube (private for review)...")
-    genai.configure(api_key=GEMINI_API_KEY)
-    model = genai.GenerativeModel("gemini-1.5-flash")
-    meta_prompt = f"""Generate YouTube metadata for a kids story: "{story_prompt}". JSON with: "title", "description", "tags"."""
-    resp = model.generate_content(meta_prompt)
-    meta = json.loads(resp.text.strip().replace("```json", "").replace("```", ""))
-
     creds = Credentials.from_authorized_user_file(YOUTUBE_TOKEN_FILE, YOUTUBE_SCOPES)
     youtube = build("youtube", "v3", credentials=creds)
     thumbnail_path = generate_thumbnail(story_prompt)
 
     body = {
         "snippet": {
-            "title": meta["title"], "description": meta["description"],
-            "tags": meta["tags"], "categoryId": "27", # Education
+            "title": story_prompt.title(),
+            "description": f"A wonderful bedtime story about {story_prompt}. Enjoy this read-aloud story for kids!",
+            "tags": ["kids story", "read aloud", "childrens book", "bedtime story", story_prompt],
+            "categoryId": "27", # Education
         },
         "status": {"privacyStatus": "private"},
     }
@@ -213,18 +212,22 @@ def upload_to_youtube(video_path, story_prompt):
 def run_pipeline():
     try:
         story_prompt = get_story_prompt()
+        if not story_prompt:
+            return jsonify({"status": "error", "message": "No story prompts available."}), 500
+            
         story = generate_story_and_art(story_prompt)
         images = generate_images(story["image_prompts"])
         audios = generate_audio(story["story_script"])
-        final = assemble_video(images, audios, story["story_script"])
-        upload_to_youtube(final, story_prompt)
+        final_video = assemble_video(images, audios, story["story_script"])
+        upload_to_youtube(final_video, story_prompt)
         return jsonify({"status": "success", "prompt": story_prompt})
     except Exception as e:
         print(f"An error occurred in the pipeline: {e}")
         return jsonify({"status": "error", "message": str(e)}), 500
 
-# --- LOCAL TESTING ---
+# --- Render Entry Point ---
 if __name__ == "__main__":
-    port = int(os.environ.get('PORT', 5000))
+    port = int(os.environ.get('PORT', 10000))
+    # We only need to run the Flask app, not the whole pipeline on startup
     app.run(host="0.0.0.0", port=port)
 
