@@ -3,6 +3,7 @@ import json
 import random
 import requests
 import google.generativeai as genai
+from flask import Flask, jsonify
 from moviepy.editor import (ImageClip, AudioFileClip, VideoFileClip,
                             concatenate_videoclips, TextClip,
                             CompositeVideoClip, CompositeAudioClip, vfx)
@@ -10,6 +11,7 @@ from moviepy.audio.fx.all import audio_loop
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
+
 
 # --- CONFIGURATION ---
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
@@ -21,17 +23,19 @@ YOUTUBE_SCOPES = ["https://www.googleapis.com/auth/youtube.upload"]
 # Persistent storage on Render
 DATA_DIR = "/var/data/storybot"
 ASSETS_DIR = os.path.join(DATA_DIR, "assets")
+INTRO_FOLDER = os.path.join(DATA_DIR, "intros")
+OUTRO_FOLDER = os.path.join(DATA_DIR, "outros")
+MUSIC_FOLDER = os.path.join(DATA_DIR, "music")
+
 os.makedirs(ASSETS_DIR, exist_ok=True)
+os.makedirs(INTRO_FOLDER, exist_ok=True)
+os.makedirs(OUTRO_FOLDER, exist_ok=True)
+os.makedirs(MUSIC_FOLDER, exist_ok=True)
 
 # File paths
 STORY_PROMPTS_FILE = os.path.join(DATA_DIR, "story_prompts.txt")
 YOUTUBE_TOKEN_FILE = os.path.join(DATA_DIR, "youtube_token.json")
 CREDENTIALS_FILE = "credentials.json"  # stored as secret file
-
-# Folders for intros/outros/music (upload manually)
-INTRO_FOLDER = "intros"
-OUTRO_FOLDER = "outros"
-MUSIC_FOLDER = "music"
 
 NUM_SCENES = 6
 
@@ -150,10 +154,8 @@ def assemble_video(intro, images, audios, script, outro):
 
     # intro clip
     if intro:
-        clips.append(
-            VideoFileClip(intro).subclip(0,
-                                         min(5,
-                                             VideoFileClip(intro).duration)))
+        intro_clip = VideoFileClip(intro)
+        clips.append(intro_clip.subclip(0, min(5, intro_clip.duration)))
 
     # pick random music
     music_file = get_random_file(MUSIC_FOLDER)
@@ -172,7 +174,7 @@ def assemble_video(intro, images, audios, script, outro):
             txt=text,
             fontsize=32,
             color="white",
-            font="DejaVu-Sans-Bold",
+            font="Arial-Bold",
             stroke_color="black",
             stroke_width=2,
             size=(1200, None),
@@ -192,10 +194,8 @@ def assemble_video(intro, images, audios, script, outro):
 
     # outro clip
     if outro:
-        clips.append(
-            VideoFileClip(outro).subclip(0,
-                                         min(5,
-                                             VideoFileClip(outro).duration)))
+        outro_clip = VideoFileClip(outro)
+        clips.append(outro_clip.subclip(0, min(5, outro_clip.duration)))
 
     final = concatenate_videoclips(clips, method="compose")
     out_path = os.path.join(DATA_DIR, "final_story.mp4")
@@ -217,7 +217,7 @@ def generate_thumbnail(story_prompt):
     """
 
     resp = model.generate_content(thumb_prompt)
-    clean_prompt = resp.text.strip().replace("```json", "").replace("```", "")
+    clean_prompt = resp.text.strip().replace("```json", "").replace("```", "").strip()
 
     api_url = "https://api.clipdrop.co/text-to-image/v1"
     headers = {"x-api-key": CLIPDROP_API_KEY}
@@ -259,7 +259,7 @@ def upload_to_youtube(video, story_prompt):
         },
         "status": {
             "privacyStatus": "private"
-        },  # REVIEW FIRST
+        },
     }
 
     request = youtube.videos().insert(
@@ -277,20 +277,26 @@ def upload_to_youtube(video, story_prompt):
         f"✅ Uploaded (private): https://youtube.com/watch?v={response['id']}")
 
 
-# --- MAIN ---
-if __name__ == "__main__":
-    print("--- 🚀 Starting Storybook Automation ---")
+# --- FLASK APP (for Render) ---
+app = Flask(__name__)
+
+@app.route("/run", methods=["GET"])
+def run_pipeline():
     story_prompt = get_story_prompt()
     story = generate_story_and_art(story_prompt)
     images = generate_images(story["image_prompts"])
     audios = generate_audio(story["story_script"])
-
     intro = get_random_file(INTRO_FOLDER)
     outro = get_random_file(OUTRO_FOLDER)
-
     final = assemble_video(intro, images, audios, story["story_script"], outro)
     upload_to_youtube(final, story_prompt)
-    print("--- ✅ Complete (check YouTube Studio to publish manually) ---")
+    return jsonify({"status": "success", "prompt": story_prompt})
+
+
+# --- LOCAL TESTING ---
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=5000)
+
 
 # a
 # a
